@@ -1,6 +1,7 @@
 """Nexus Scan Pro: local document engine. Original implementation."""
 from __future__ import annotations
 import io, math, os, re, subprocess, sys, tempfile, threading, uuid, zipfile
+from contextlib import ExitStack
 from pathlib import Path
 from xml.sax.saxutils import escape
 from PIL import Image, ImageOps, ImageFilter, ImageEnhance, ImageDraw
@@ -174,14 +175,14 @@ def export_document(sources,pages,out,opts,progress=lambda *args:None,cancel=lam
     out=Path(out)
     try:
         if mode=="images":output_zip=zipfile.ZipFile(out,"w",zipfile.ZIP_STORED)
-        with tempfile.TemporaryDirectory(prefix="nexus-export-") as td:
+        with tempfile.TemporaryDirectory(prefix="nexus-export-") as td, ExitStack() as streams:
             tmp=Path(td)
             for i,p in enumerate(pages):
                 if cancel():raise InterruptedError("Exportación cancelada.")
                 progress(i,len(pages),"Procesando página "+str(i+1))
                 src=sources[p["source"]];native=""
                 if src["kind"]=="pdf" and unchanged(p) and not force and mode!="images":
-                    if p["source"] not in readers:readers[p["source"]]=PdfReader(src["path"])
+                    if p["source"] not in readers:readers[p["source"]]=PdfReader(streams.enter_context(open(src["path"],"rb")))
                     reader=readers[p["source"]];original=reader.pages[p["index"]]
                     if mode in ("pdf","compressed"):
                         writer.add_page(original);continue
@@ -193,7 +194,11 @@ def export_document(sources,pages,out,opts,progress=lambda *args:None,cancel=lam
                         continue
                 im=processed(src,p,dpi)
                 pic=tmp/f"page-{i+1:05}.jpg"
-                im.convert("RGB").save(pic,"JPEG",quality=quality,optimize=True,dpi=(dpi,dpi));im.close()
+                try:
+                    if im.mode=="RGB":im.save(pic,"JPEG",quality=quality,optimize=True,dpi=(dpi,dpi))
+                    else:
+                        with im.convert("RGB") as converted:converted.save(pic,"JPEG",quality=quality,optimize=True,dpi=(dpi,dpi))
+                finally:im.close()
                 if mode=="images":
                     output_zip.write(pic,f"pagina-{i+1:04}.jpg");pic.unlink();continue
                 base=tmp/f"out-{i+1:05}"

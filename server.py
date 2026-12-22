@@ -2,6 +2,7 @@ from __future__ import annotations
 import argparse, json, os, secrets, shutil, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.parse, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parent))
 import engine as E
 
 HERE=Path(__file__).resolve().parent
@@ -40,7 +41,7 @@ class State:
             def task():
                 try:
                     E.export_document(sources,pages,path,opts,update,lambda:j["cancel"])
-                    with self.lock:j.update(status="done",done=len(pages),message="Archivo listo",size=path.stat().st_size)
+                    with self.lock:j.update(status="done",ticket=secrets.token_urlsafe(24),done=len(pages),message="Archivo listo",size=path.stat().st_size)
                 except InterruptedError:
                     with self.lock:j.update(status="cancelled",message="Exportación cancelada")
                 except Exception as exc:
@@ -50,12 +51,15 @@ class State:
         with self.lock:
             if self.active and self.jobs[self.active]["status"]=="running":raise ValueError("Cancela primero la exportación.")
             for s in self.sources.values():Path(s["path"]).unlink(missing_ok=True)
+            for j in self.jobs.values():Path(j["path"]).unlink(missing_ok=True)
             self.sources.clear()
+            self.jobs.clear()
+            self.active=None
     def scan_wia(self):
         if os.name!="nt":raise ValueError("El escáner WIA solo está disponible en Windows.")
         path=self.root/(E.uid()+".jpg")
         script=HERE/"scan-wia.ps1"
-        cmd=["powershell.exe","-NoProfile","-File",str(script),str(path)]
+        cmd=[str(Path(os.environ["SystemRoot"])/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"),"-NoProfile","-File",str(script),str(path)]
         result=subprocess.run(cmd,timeout=180,capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW)
         if result.returncode or not path.exists():raise ValueError("Escaneo cancelado o escáner WIA no disponible.")
         return self.add(path,"Escáner.jpg")
@@ -83,7 +87,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self.valid_host():return False
         origin=self.headers.get("Origin")
         if origin and origin not in {f"http://127.0.0.1:{self.server.server_port}",f"http://localhost:{self.server.server_port}"}:return False
-        return secrets.compare_digest(self.headers.get("X-Nexus-Token","") or q.get("token",[""])[0],self.st.token)
+        if self.parse()[0]=="/api/download" and self.command=="GET":
+            with self.st.lock:
+                j=self.st.jobs.get(q.get("id",[""])[0])
+                supplied=q.get("ticket",[""])[0]
+                if j and j["status"]=="done" and supplied.isascii() and secrets.compare_digest(supplied,j["ticket"]):
+                    return True
+        key=self.headers.get("X-Nexus-Token","")
+        return key.isascii() and secrets.compare_digest(key,self.st.token)
     def parse(self):u=urllib.parse.urlsplit(self.path);return u.path,urllib.parse.parse_qs(u.query)
     def body_json(self):
         n=int(self.headers.get("Content-Length","0"))
@@ -101,11 +112,12 @@ class Handler(BaseHTTPRequestHandler):
                 file=HERE/path[1:]
                 self.send(200,file.read_bytes(),{".js":"text/javascript; charset=utf-8",".css":"text/css; charset=utf-8",".svg":"image/svg+xml"}[file.suffix]);return
             if not self.authorized(q):self.json({"error":"Acceso no autorizado"},403);return
-            if path=="/api/status":self.json({"ocr":self.st.ocr,"windows":os.name=="nt","version":"1.1.0-preview","limit":MAX_UPLOAD});return
+            if path=="/api/status":self.json({"ocr":self.st.ocr,"windows":os.name=="nt","version":"1.2.0-preview","limit":MAX_UPLOAD});return
             if path=="/api/job":
                 j=self.st.jobs.get(q.get("id",[""])[0])
                 if not j:raise ValueError("Exportación desconocida.")
-                self.json({k:v for k,v in j.items() if k not in ("path","cancel")});return
+                with self.st.lock:info={k:v for k,v in j.items() if k not in ("path","cancel")}
+                self.json(info);return
             if path=="/api/download":
                 j=self.st.jobs.get(q.get("id",[""])[0])
                 if not j or j["status"]!="done":raise ValueError("Archivo aún no disponible.")
